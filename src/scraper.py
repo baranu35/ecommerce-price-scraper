@@ -46,11 +46,11 @@ class Product:
 class ScraperConfig:
     """Configuration for the scraper behavior."""
     base_url: str = "https://books.toscrape.com"
-    max_pages: int = 0          # 0 = scrape all pages
-    delay_min: float = 1.0      # minimum delay between requests (seconds)
-    delay_max: float = 3.0      # maximum delay between requests (seconds)
-    max_retries: int = 3        # retry failed requests up to N times
-    timeout: int = 30           # request timeout in seconds
+    max_pages: int = 0
+    delay_min: float = 1.0
+    delay_max: float = 3.0
+    max_retries: int = 3
+    timeout: int = 30
     user_agent: str = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -64,7 +64,7 @@ class ScraperConfig:
                 "User-Agent": self.user_agent,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "en-US,en;q=0.9",
-                "Accept-Encoding": "gzip, deflate, br",
+                "Accept-Encoding": "identity",
                 "Connection": "keep-alive",
             }
 
@@ -104,25 +104,18 @@ class EcommerceScraper:
 
     # ── HTTP Layer ─────────────────────────────────────────────────
     def _fetch(self, url: str) -> Optional[BeautifulSoup]:
-        """
-        Fetch a URL with retry logic and exponential backoff.
-        Returns a BeautifulSoup object or None on failure.
-        """
+        """Fetch a URL with retry logic and exponential backoff."""
         for attempt in range(1, self.config.max_retries + 1):
             try:
                 response = self.session.get(url, timeout=self.config.timeout)
                 response.raise_for_status()
-
                 return BeautifulSoup(response.text, "html.parser")
 
             except requests.exceptions.HTTPError as e:
                 status = e.response.status_code if e.response else "?"
                 logger.warning(f"HTTP {status} on {url} (attempt {attempt}/{self.config.max_retries})")
-
                 if status == 404:
-                    logger.error(f"Page not found: {url}")
                     return None
-
                 if status == 429:
                     wait = 2 ** attempt * 5
                     logger.warning(f"Rate limited. Waiting {wait}s...")
@@ -139,7 +132,6 @@ class EcommerceScraper:
                 self.stats["errors"] += 1
                 return None
 
-            # Exponential backoff between retries
             if attempt < self.config.max_retries:
                 wait = 2 ** attempt + random.uniform(0, 1)
                 self.stats["retries"] += 1
@@ -157,21 +149,16 @@ class EcommerceScraper:
 
     # ── Parsing Layer ──────────────────────────────────────────────
     def _parse_listing_page(self, soup: BeautifulSoup) -> list[dict]:
-        """
-        Parse a product listing page and extract basic info + detail URLs.
-        Returns a list of dicts with partial product data.
-        """
+        """Parse a product listing page and extract basic info + detail URLs."""
         items = []
         product_cards = soup.select("article.product_pod")
 
         for card in product_cards:
             try:
-                # Title & URL
                 title_tag = card.select_one("h3 a")
                 title = title_tag["title"] if title_tag else "Unknown"
                 relative_url = title_tag["href"] if title_tag else ""
 
-                # Build absolute URL
                 if relative_url.startswith("catalogue/"):
                     detail_url = f"{self.config.base_url}/{relative_url}"
                 elif relative_url.startswith("../"):
@@ -179,17 +166,16 @@ class EcommerceScraper:
                 else:
                     detail_url = f"{self.config.base_url}/catalogue/{relative_url}"
 
-                # Price
                 price_tag = card.select_one("p.price_color")
                 price_text = price_tag.get_text(strip=True) if price_tag else "0"
                 currency = price_text[0] if price_text else "£"
-                price = float(price_text.replace("£", "").replace("€", "").replace("$", "").strip())
+                price = float(
+                    price_text.replace("£", "").replace("€", "").replace("$", "").replace("Â", "").strip()
+                )
 
-                # Availability
-                stock_tag = card.select_one("p.instock, p.availability")
+                stock_tag = card.select_one("p.availability")
                 availability = stock_tag.get_text(strip=True) if stock_tag else "Unknown"
 
-                # Rating
                 rating_tag = card.select_one("p.star-rating")
                 rating = None
                 if rating_tag:
@@ -198,7 +184,6 @@ class EcommerceScraper:
                             rating = RATING_MAP[cls.lower()]
                             break
 
-                # Image
                 img_tag = card.select_one("div.image_container img")
                 img_src = img_tag["src"] if img_tag else ""
                 if img_src and not img_src.startswith("http"):
@@ -222,24 +207,17 @@ class EcommerceScraper:
         return items
 
     def _parse_detail_page(self, soup: BeautifulSoup) -> dict:
-        """
-        Parse a product detail page for additional info
-        (description, category, UPC).
-        """
+        """Parse a product detail page for description, category, UPC."""
         details = {}
-
         try:
-            # Category (from breadcrumb)
             breadcrumbs = soup.select("ul.breadcrumb li")
             if len(breadcrumbs) >= 3:
                 details["category"] = breadcrumbs[2].get_text(strip=True)
 
-            # Description
             desc_tag = soup.select_one("#product_description ~ p")
             if desc_tag:
                 details["description"] = desc_tag.get_text(strip=True)
 
-            # Product Information Table (UPC, etc.)
             info_table = soup.select("table.table-striped tr")
             for row in info_table:
                 header = row.select_one("th")
@@ -262,7 +240,6 @@ class EcommerceScraper:
 
         next_href = next_btn["href"]
 
-        # Handle relative URLs
         if "catalogue/" in current_url:
             base = current_url.rsplit("/", 1)[0]
             return f"{base}/{next_href}"
@@ -274,13 +251,6 @@ class EcommerceScraper:
         """
         Main entry point. Scrapes all product listing pages,
         optionally fetches detail pages for extra info.
-
-        Args:
-            include_details: If True, visit each product's detail page
-                             for description, category, and UPC.
-
-        Returns:
-            List of Product dataclass instances.
         """
         logger.info("=" * 60)
         logger.info(f"Starting scrape: {self.config.base_url}")
@@ -293,7 +263,6 @@ class EcommerceScraper:
         page_num = 1
 
         while current_url:
-            # Check page limit
             if self.config.max_pages > 0 and page_num > self.config.max_pages:
                 logger.info(f"Reached page limit ({self.config.max_pages})")
                 break
@@ -305,11 +274,9 @@ class EcommerceScraper:
                 logger.error(f"Could not fetch page {page_num}. Stopping.")
                 break
 
-            # Parse listing page
             items = self._parse_listing_page(soup)
             logger.info(f"  Found {len(items)} products on page {page_num}")
 
-            # Optionally fetch detail pages
             for i, item in enumerate(items, 1):
                 if include_details and item.get("url"):
                     logger.info(f"  Fetching details [{i}/{len(items)}]: {item['title'][:50]}...")
@@ -319,7 +286,6 @@ class EcommerceScraper:
                         extra = self._parse_detail_page(detail_soup)
                         item.update(extra)
 
-                # Create Product object
                 product = Product(
                     title=item.get("title", ""),
                     price=item.get("price", 0.0),
@@ -337,7 +303,6 @@ class EcommerceScraper:
             self.stats["pages_scraped"] += 1
             self.stats["products_found"] = len(self.products)
 
-            # Find next page
             current_url = self._get_next_page_url(soup, current_url)
             page_num += 1
 
@@ -357,7 +322,6 @@ class EcommerceScraper:
         logger.info(f"  Retries       : {self.stats['retries']}")
         logger.info("=" * 60)
 
-    # ── Utility ────────────────────────────────────────────────────
     def to_dicts(self) -> list[dict]:
         """Convert products to a list of dictionaries."""
         return [asdict(p) for p in self.products]
